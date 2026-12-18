@@ -2,6 +2,7 @@
 from homeassistant.const import  UnitOfTemperature
 
 DOMAIN = "mspa"
+LEGACY_DEVICE_ID = "mspa_hottub"
 DEFAULT_SCAN_INTERVAL = 60
 IDLE_SCAN_INTERVAL = 120  # Polling interval when spa is idle (nothing running, stable)
 ACTIVE_SCAN_INTERVAL = 30  # Polling interval when spa is active (heater/filter on)
@@ -22,6 +23,10 @@ IDLE_STABLE_THRESHOLD = 600  # Seconds of unchanged state before entering idle t
 # Configuration
 CONF_PRODUCT_ID = "product_id"
 CONF_REGION = "region"
+CONF_WIFI_SSID = "wifi_ssid"
+CONF_WIFI_PASSWORD = "wifi_password"
+CONF_BLUETOOTH_FALLBACK = "bluetooth_fallback"
+DEFAULT_BLUETOOTH_FALLBACK = False
 CONF_TRACK_TEMPERATURE_UNIT = "track_temperature_unit"
 CONF_RESTORE_STATE = "restore_state"
 CONF_ALWAYS_ENFORCE_UNIT = "always_enforce_unit"

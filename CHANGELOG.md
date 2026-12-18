@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Added optional Bluetooth fallback for MSpa hot tub readings and controls, with automatic return to Wi-Fi and a connection type sensor.
+- Added a Reconnect Wi-Fi button that sends saved network settings over Bluetooth and verifies that the hot tub comes back online.
+
 ## [2026.12.1]
 
 ### Added

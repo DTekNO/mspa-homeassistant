@@ -8,6 +8,19 @@ import json
 
 import logging
 import functools
+import re
+from urllib.parse import urlsplit
+
+from .bluetooth_transport import MSpaBluetooth
+from .connection import MSpaConnection, SpaConnectionError, WifiRecoveryError
+
+from .const import (
+    CONF_BLUETOOTH_FALLBACK,
+    CONF_WIFI_SSID,
+    DEFAULT_BLUETOOTH_FALLBACK,
+    LEGACY_DEVICE_ID,
+)
+from .mesh.protocol import wifi_settings_payload
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -152,6 +165,8 @@ _DEMO_STATUS = {
 # did have a timeout already used, and the worst case of 40 s still lands inside that
 # interval — where the old bare `timeout=30` allowed 30 to connect plus 30 to read.
 _HTTP_TIMEOUT = (10, 30)
+# A stalled cloud request should give way to Bluetooth promptly when fallback is enabled.
+_WIFI_FALLBACK_TIMEOUT = (5, 8)
 
 
 def _new_session() -> requests.Session:
@@ -230,6 +245,20 @@ class MSpaApiClient:
         self.serial_number = None
         self.mac_address = None
         self._last_status = None
+        self._cloud_device = None
+        self._mesh_import_retry_at = 0.0
+        self._bluetooth = (
+            MSpaBluetooth(hass, coordinator.config_entry.entry_id, device_id)
+            if coordinator is not None and not self.is_demo
+            else None
+        )
+        self._bluetooth_enabled = bool(
+            self._bluetooth
+            and coordinator.config_entry.options.get(
+                CONF_BLUETOOTH_FALLBACK, DEFAULT_BLUETOOTH_FALLBACK
+            )
+        )
+        self._connection = MSpaConnection(self._get_wifi_status, self._send_wifi_command)
         
         _LOGGER.debug("DIAGNOSTIC: MSpa API initialized for region: %s, endpoint: %s", 
                      self.region, self.base_url)
@@ -248,6 +277,21 @@ class MSpaApiClient:
     def _throttle(self) -> _MSpaThrottle:
         """Per-account rate limiter shared by all API clients for this account."""
         return self.hass.data["mspa_auth"][self._creds_key]["throttle"]
+
+    @property
+    def connection_type(self):
+        return self._connection.kind
+
+    @property
+    def bluetooth_fallback_enabled(self):
+        return self._bluetooth_enabled
+
+    @property
+    def _uses_bluetooth(self):
+        return self._bluetooth is not None and (
+            self._bluetooth_enabled
+            or bool(self.coordinator.config_entry.data.get(CONF_WIFI_SSID))
+        )
 
     @property
     def _session(self) -> requests.Session:
@@ -295,7 +339,159 @@ class MSpaApiClient:
         c.mcu_version = device.get("mcu_version")
 
     async def async_init(self):
-        await self._do_async_init()
+        if not self._uses_bluetooth:
+            await self._do_async_init()
+            return
+
+        await self._load_bluetooth()
+        if self._bluetooth.profile is not None:
+            try:
+                async with asyncio.timeout(12):
+                    await self._do_async_init()
+            except (OSError, RuntimeError, ValueError) as err:
+                _LOGGER.info("MSpa is starting with its stored Bluetooth profile (%s)", type(err).__name__)
+                self._adopt_device(self._bluetooth.device)
+                self.coordinator.device_detail = self._bluetooth.detail
+        else:
+            await self._do_async_init()
+        await self._refresh_bluetooth_profile()
+        await self._connection.async_set_bluetooth(
+            self._bluetooth if self._bluetooth_enabled else None
+        )
+
+    async def _load_bluetooth(self):
+        try:
+            await self._bluetooth.async_load()
+            if (
+                self._bluetooth.device is not None
+                and self._target_device_id in (None, LEGACY_DEVICE_ID)
+            ):
+                self._target_device_id = self._bluetooth.device["device_id"]
+        except (OSError, KeyError, ValueError, TypeError) as err:
+            _LOGGER.warning("MSpa could not load its stored Bluetooth profile (%s)", type(err).__name__)
+
+    async def async_set_bluetooth_fallback(self, enabled):
+        self._bluetooth_enabled = bool(enabled and self._bluetooth is not None)
+        if self._uses_bluetooth:
+            await self._load_bluetooth()
+            self._mesh_import_retry_at = 0.0
+            await self._refresh_bluetooth_profile()
+        await self._connection.async_set_bluetooth(
+            self._bluetooth if self._bluetooth_enabled else None
+        )
+
+    async def _refresh_bluetooth_profile(self):
+        if (
+            not self._uses_bluetooth
+            or self._cloud_device is None
+            or not self.get_former_token()
+            or time.monotonic() < self._mesh_import_retry_at
+        ):
+            return
+        self._mesh_import_retry_at = time.monotonic() + 300
+        try:
+            await self._throttle.acquire()
+            response = await self.hass.async_add_executor_job(
+                functools.partial(
+                    self._session.post,
+                    f"{self.base_url}/api/mesh/network",
+                    headers=self._build_headers(self.get_former_token()),
+                    json={"is_default": True},
+                    timeout=(6, 7),
+                )
+            )
+            response.raise_for_status()
+            mesh = response.json().get("data")
+            if not isinstance(mesh, dict):
+                raise ValueError("Missing Bluetooth Mesh profile")
+            await self._bluetooth.async_import(
+                mesh, self._cloud_device, self.coordinator.device_detail
+            )
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as err:
+            _LOGGER.warning(
+                "MSpa Bluetooth profile import failed (%s); %s",
+                type(err).__name__,
+                "using the saved profile" if self._bluetooth.profile else "Wi-Fi remains available",
+            )
+
+    async def async_reconnect_wifi(self, ssid, password):
+        """Use the manual recovery path for this device's existing owner account."""
+        if self._bluetooth is None:
+            raise WifiRecoveryError("Wi-Fi recovery requires a paired spa.")
+        return await self._connection.async_reconnect_wifi(
+            self._bluetooth, functools.partial(self._wifi_activation_payload, ssid, password)
+        )
+
+    async def _wifi_activation_payload(self, ssid, password):
+        auth_state = self.hass.data["mspa_auth"][self._creds_key]
+        try:
+            async with auth_state["lock"]:
+                token = self.get_former_token() or await self._do_authenticate()
+                devices = await self._wifi_recovery_request(self._session.get, "/api/enduser/devices/", token)
+                if not isinstance(devices.get("list"), list):
+                    token = await self._do_authenticate()
+                    devices = await self._wifi_recovery_request(self._session.get, "/api/enduser/devices/", token)
+                matches = [
+                    device for device in devices.get("list", [])
+                    if str(device.get("device_id")) == str(self.device_id)
+                ]
+                if len(matches) != 1 or str(matches[0].get("binding_role")) != "1":
+                    raise WifiRecoveryError("Wi-Fi recovery requires the spa owner's MSpa account.")
+
+                owner_device = matches[0]
+                mac = owner_device.get("mac") or ""
+                product_id = owner_device.get("product_id")
+                normalize_mac = lambda value: re.sub(r"[:-]", "", str(value)).lower()
+                address = normalize_mac(mac)
+                if (
+                    not re.fullmatch(r"[0-9a-f]{12}", address)
+                    or address != normalize_mac(self.mac_address)
+                    or not product_id
+                    or str(product_id) != str(self.product_id)
+                ):
+                    raise WifiRecoveryError("MSpa could not verify the identity of the paired spa.")
+
+                ticket = await self._wifi_recovery_request(
+                    self._session.post, "/api/device/bind/code", token,
+                    json={"mac": mac, "product_id": product_id},
+                )
+                if (
+                    normalize_mac(ticket.get("mac")) != address
+                    or str(ticket.get("product_id")) != str(product_id)
+                ):
+                    raise WifiRecoveryError("MSpa returned an activation code for a different device.")
+
+                activation_url = urlsplit(ticket.get("activation_url") or "")
+                if activation_url.scheme != "https" or not activation_url.hostname:
+                    raise WifiRecoveryError("MSpa returned an invalid activation URL.")
+                return wifi_settings_payload(
+                    ssid, password, activation_url.geturl(), ticket.get("bind_code"), token
+                )
+        except WifiRecoveryError:
+            raise
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError, TypeError):
+            raise WifiRecoveryError(
+                "The MSpa cloud could not provide a usable Wi-Fi activation code."
+            ) from None
+
+    async def _wifi_recovery_request(self, request, path, token, **kwargs):
+        await self._throttle.acquire()
+        response = await self.hass.async_add_executor_job(
+            functools.partial(
+                request, self.base_url + path, headers=self._build_headers(token),
+                timeout=(6, 10), allow_redirects=False, **kwargs,
+            )
+        )
+        if response.status_code in (401, 403) and path == "/api/enduser/devices/":
+            return {}
+        response.raise_for_status()
+        data = response.json().get("data")
+        return data if isinstance(data, dict) else {}
+
+    async def async_shutdown(self):
+        await self._connection.async_set_bluetooth(None)
+        if self._bluetooth is not None:
+            await self._bluetooth.async_shutdown()
 
     async def _do_async_init(self):
         if self.is_demo:
@@ -338,10 +534,8 @@ class MSpaApiClient:
                 None,
             )
             if device is None:
-                _LOGGER.warning(
-                    "DIAGNOSTIC: Target device_id '%s' not found in device list; falling back to first device",
-                    self._target_device_id,
-                )
+                if self._target_device_id != LEGACY_DEVICE_ID:
+                    raise RuntimeError("The configured spa is missing from the account's device list")
                 device = devices[0]
             else:
                 _LOGGER.debug("DIAGNOSTIC: Found target device_id '%s' in device list", self._target_device_id)
@@ -349,11 +543,11 @@ class MSpaApiClient:
             device = devices[0]
 
         _LOGGER.debug("DIAGNOSTIC: Found %d device(s). Selected device: %s", len(devices), device)
+        self._cloud_device = device
         self._adopt_device(device)
 
-        # Fetch extended device detail (once on init, non-critical)
-        detail = await self.get_device_detail()
-        self.coordinator.device_detail = detail
+        # The Mesh profile may need the UUID from the extended device details.
+        self.coordinator.device_detail = await self.get_device_detail()
 
     @staticmethod
     def generate_nonce(length=32):
@@ -403,21 +597,6 @@ class MSpaApiClient:
             return f"{parts[0][:3]}***@{parts[1]}"
         return "***"
 
-    def _obfuscate_response(self, response_data):
-        """Obfuscate email addresses in response data for logging."""
-        if not self.account_email:
-            return response_data
-
-        obfuscated = self._obfuscate_email()
-
-        # Convert to JSON string, replace email, then parse back
-        import copy
-        safe_data = copy.deepcopy(response_data)
-        data_str = json.dumps(safe_data)
-        data_str = data_str.replace(self.account_email, obfuscated)
-        return json.loads(data_str)
-
-
     async def authenticate(self):
         auth_state = self.hass.data["mspa_auth"][self._creds_key]
         lock = auth_state["lock"]
@@ -452,7 +631,6 @@ class MSpaApiClient:
         _LOGGER.debug("DIAGNOSTIC: Attempting authentication to %s", token_request_url)
         obfuscated_email = self._obfuscate_email()
         _LOGGER.debug("DIAGNOSTIC: Account email: %s", obfuscated_email)
-        _LOGGER.debug("DIAGNOSTIC: Password hash length: %d, first 6 chars: %s", len(self.password), self.password[:6] if self.password else "None")
 
         try:
             response = await self.hass.async_add_executor_job(
@@ -461,11 +639,6 @@ class MSpaApiClient:
             _LOGGER.debug("DIAGNOSTIC: Authentication HTTP status code: %s", response.status_code)
 
             response_json = response.json()
-
-            # Obfuscate sensitive data in response for logging
-            safe_response = self._obfuscate_response(response_json)
-            _LOGGER.debug("DIAGNOSTIC: Authentication raw response: %s", response.text.replace(self.account_email, obfuscated_email) if self.account_email in response.text else response.text)
-            _LOGGER.debug("DIAGNOSTIC: Authentication parsed response: %s", safe_response)
 
             token = response_json.get("data", {}).get("token")
             if token is not None:
@@ -486,8 +659,7 @@ class MSpaApiClient:
                     _LOGGER.error("DIAGNOSTIC:   3. Try resetting your password in the MSpa app and using a simple password (letters and numbers only)")
                     raise RuntimeError(f"Authentication failed: {error_message}. Please check your password in the MSpa mobile app.")
 
-                _LOGGER.error("DIAGNOSTIC: No token in response. Response data: %s", response_json.get("data"))
-                _LOGGER.error("DIAGNOSTIC: Full response: %s", response_json)
+                _LOGGER.error("DIAGNOSTIC: No token in authentication response (code=%s)", error_code)
                 raise RuntimeError(
                     f"Authentication failed: no token in response (code={error_code}, message={error_message})"
                 )
@@ -511,6 +683,11 @@ class MSpaApiClient:
             return {"message": "SUCCESS"}
 
         _LOGGER.debug("send_device_command: %s, retry %s", desired_dict, retry)
+        if retry:
+            return await self._send_wifi_command(desired_dict, retry=True)
+        return await self._connection.async_command(desired_dict)
+
+    async def _send_wifi_command(self, desired_dict, retry=False):
         auth_state = self.hass.data["mspa_auth"][self._creds_key]
         async with auth_state["api_lock"]:
             return await self._send_device_command_locked(desired_dict, retry)
@@ -527,21 +704,27 @@ class MSpaApiClient:
 
         url = f"{self.base_url}/api/device/command"
         _LOGGER.debug("send_device_command: %s, url: %s", desired_dict, url)
+        timeout = _WIFI_FALLBACK_TIMEOUT if self._bluetooth_enabled else _HTTP_TIMEOUT
         await self._throttle.acquire()
         response = await self.hass.async_add_executor_job(
             functools.partial(self._session.post, url, headers=headers,
-                              json=payload, timeout=_HTTP_TIMEOUT)
+                              json=payload, timeout=timeout)
         )
+        if response.status_code >= 500:
+            response.raise_for_status()
         response = response.json()
-        if (response.get('message') != 'SUCCESS') and (not retry):
-            token = await self.authenticate()
+        message = str(response.get("message", "")).lower()
+        if "offline" in message or "not online" in message:
+            return response
+        if response.get("message") != "SUCCESS" and not retry:
+            await self.authenticate()
             return await self._send_device_command_locked(desired_dict, True)
 
         # Turning off the filter must also turn off the heater.
         # Call the inner method directly — we already hold api_lock and calling
         # set_heater_state() → send_device_command() would deadlock trying to
         # re-acquire the non-reentrant asyncio.Lock.
-        if desired_dict.get("filter_state") == 0:
+        if response.get("message") == "SUCCESS" and desired_dict.get("filter_state") == 0:
             await self._send_device_command_locked({"heater_state": 0})
 
         # Do NOT call coordinator.async_request_refresh() here.
@@ -601,22 +784,37 @@ class MSpaApiClient:
             _LOGGER.debug("DEMO MODE: returning mock status")
             return status
 
+        if retry:
+            return await self._get_wifi_status(retry=True)
+        return await self._connection.async_read()
+
+    async def _get_wifi_status(self, retry=False):
         headers = self._build_headers(self.get_former_token())
         payload = {
             "device_id": self.device_id,
             "product_id": self.product_id
         }
         url = f"{self.base_url}/api/device/thing_shadow/"
+        timeout = _WIFI_FALLBACK_TIMEOUT if self._bluetooth_enabled else _HTTP_TIMEOUT
         await self._throttle.acquire()
         response = await self.hass.async_add_executor_job(
             functools.partial(self._session.post, url, headers=headers,
-                              json=payload, timeout=_HTTP_TIMEOUT)
+                              json=payload, timeout=timeout)
         )
-        response = response.json()
-        if not response.get("data") and not retry:
-            await self.authenticate()
-            return await self.get_hot_tub_status(True)
-        data = response["data"]
+        if response.status_code >= 500:
+            response.raise_for_status()
+        payload = response.json()
+        data = payload.get("data")
+        if not isinstance(data, dict) or not data:
+            message = str(payload.get("message", "")).lower()
+            if "offline" in message or "not online" in message:
+                return {"is_online": False}
+            if not retry:
+                await self.authenticate()
+                return await self._get_wifi_status(True)
+            raise SpaConnectionError("MSpa cloud did not return a device status")
+        if self._uses_bluetooth and self._bluetooth.profile is None:
+            await self._refresh_bluetooth_profile()
         _LOGGER.debug("get_hot_tub_status %s", data)
         return data
 

@@ -15,7 +15,7 @@ Key facts:
 - **Domain**: `mspa`
 - **Current stable**: see `custom_components/mspa/manifest.json` → `version`
 - **Supported HA versions**: whatever is current; no legacy HA support needed
-- **No local device control** — all communication goes through the MSpa cloud API
+- **Wi-Fi first** with optional Bluetooth Mesh fallback for status and controls. Wi-Fi recovery uses Bluetooth and an activation code from the MSpa cloud.
 - **Single Python package**: everything lives under `custom_components/mspa/`
 
 ---

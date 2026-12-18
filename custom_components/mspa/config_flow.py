@@ -1,5 +1,6 @@
 """Config flow for MSpa Hot Tub integration."""
 import logging
+import re
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -9,6 +10,9 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 from .const import (
     DOMAIN,
@@ -22,6 +26,9 @@ from .const import (
     DEFAULT_BUBBLE_POWER,
     DEFAULT_HEATER_POWER_PREHEAT,
     DEFAULT_HEATER_POWER_HEAT,
+    CONF_BLUETOOTH_FALLBACK,
+    CONF_WIFI_PASSWORD,
+    CONF_WIFI_SSID,
     CONF_TRACK_TEMPERATURE_UNIT,
     CONF_RESTORE_STATE,
     CONF_ALWAYS_ENFORCE_UNIT,
@@ -32,6 +39,7 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_SCHEDULE_TARGET_TEMP,
     DEFAULT_SCHEDULE_TARGET_TEMP,
+    DEFAULT_BLUETOOTH_FALLBACK,
 )
 import hashlib
 from .mspa_api import DEMO_EMAIL, _DEMO_DEVICES
@@ -39,6 +47,40 @@ from .mspa_api import DEMO_EMAIL, _DEMO_DEVICES
 _LOGGER = logging.getLogger(__name__)
 
 from typing import Any, Tuple, Optional
+
+def _wifi_recovery_form(saved_ssid=None, *, reconfigure=False):
+    description = {"suggested_value": saved_ssid} if saved_ssid else None
+    fields = {
+        vol.Optional(CONF_WIFI_SSID, description=description): str,
+        vol.Optional(CONF_WIFI_PASSWORD): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
+    }
+    if reconfigure and saved_ssid:
+        fields[vol.Optional("remove_wifi_credentials", default=False)] = bool
+    return vol.Schema(fields)
+
+
+def _wifi_credentials(user_input, existing):
+    """Validate Wi-Fi credentials while keeping an existing password out of forms."""
+    if user_input.get("remove_wifi_credentials"):
+        return {}, {}
+    saved_ssid = existing.get(CONF_WIFI_SSID, "")
+    ssid = user_input.get(CONF_WIFI_SSID) or saved_ssid
+    password = user_input.get(CONF_WIFI_PASSWORD, "")
+    if not ssid and not password:
+        return {}, {}
+    if not 1 <= len(ssid.encode("utf-8")) <= 32 or "\x00" in ssid:
+        return {}, {CONF_WIFI_SSID: "invalid_wifi_ssid"}
+    if not password and ssid == saved_ssid:
+        password = existing.get(CONF_WIFI_PASSWORD, "")
+    if "\x00" in password or not (
+        8 <= len(password.encode("utf-8")) <= 63
+        or re.fullmatch(r"[0-9a-fA-F]{64}", password)
+    ):
+        return {}, {CONF_WIFI_PASSWORD: "invalid_wifi_password"}
+    return {CONF_WIFI_SSID: ssid, CONF_WIFI_PASSWORD: password}, {}
+
 
 def detect_region_from_hass(hass) -> Tuple[str, Optional[str]]:
     """Detect region based on Home Assistant country/timezone with fallback to ROW.
@@ -216,13 +258,43 @@ class MSpaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         alias = device.get("device_alias") or device.get("product_model") or ""
         title = f"MSpa {alias}".strip() if alias else "MSpa Hot Tub"
 
-        return self.async_create_entry(
-            title=title,
-            data={
-                **self._data,
-                "device_id": device_id,
-                "product_id": device.get("product_id"),
-            },
+        self._device_title = title
+        self._data.update(device_id=device_id, product_id=device.get("product_id"))
+        if self._data["account_email"] == DEMO_EMAIL:
+            return self.async_create_entry(title=title, data=self._data)
+        return await self.async_step_wifi_recovery()
+
+    async def async_step_wifi_recovery(self, user_input=None):
+        """Offer Wi-Fi recovery for each spa during setup."""
+        errors = {}
+        if user_input is not None:
+            credentials, errors = _wifi_credentials(user_input, {})
+            if not errors:
+                return self.async_create_entry(
+                    title=self._device_title, data={**self._data, **credentials}
+                )
+        return self.async_show_form(
+            step_id="wifi_recovery", data_schema=_wifi_recovery_form(), errors=errors
+        )
+
+    async def async_step_reconfigure(self, user_input=None):
+        """Save or remove the recovery network for the existing device."""
+        entry = self._get_reconfigure_entry()
+        if entry.data.get("account_email") == DEMO_EMAIL:
+            return self.async_abort(reason="demo_no_wifi_recovery")
+        errors = {}
+        if user_input is not None:
+            credentials, errors = _wifi_credentials(user_input, entry.data)
+            if not errors:
+                data = dict(entry.data)
+                data.pop(CONF_WIFI_SSID, None)
+                data.pop(CONF_WIFI_PASSWORD, None)
+                data.update(credentials)
+                return self.async_update_and_abort(entry, data=data)
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=_wifi_recovery_form(entry.data.get(CONF_WIFI_SSID), reconfigure=True),
+            errors=errors,
         )
 
     async def _fetch_devices(self, email: str, password_hash: str, region: str) -> list:
@@ -255,6 +327,7 @@ class MSpaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 # was set from outside the dialog and must survive a Submit — see async_step_init.
 # test_options_flow_key_list_matches_the_form keeps the two in step.
 OPTION_KEYS = frozenset({
+    CONF_BLUETOOTH_FALLBACK,
     "pump_power", "bubble_power", "heater_power_preheat", "heater_power_heat",
     CONF_TRACK_TEMPERATURE_UNIT, CONF_ALWAYS_ENFORCE_UNIT, CONF_RESTORE_STATE,
     CONF_UVC_KEEP_FILTER, CONF_HEATER_KEEP_FILTER, CONF_WEATHER_ENTITY,
@@ -281,6 +354,10 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data={**hidden, **user_input})
 
         data_schema = vol.Schema({
+            vol.Optional(
+                CONF_BLUETOOTH_FALLBACK,
+                default=self.config_entry.options.get(CONF_BLUETOOTH_FALLBACK, DEFAULT_BLUETOOTH_FALLBACK),
+            ): bool,
             vol.Optional(
                 "pump_power",
                 default=self.config_entry.options.get("pump_power", DEFAULT_PUMP_POWER),

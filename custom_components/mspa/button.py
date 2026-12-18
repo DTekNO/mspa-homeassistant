@@ -1,10 +1,12 @@
-"""Button platform for MSpa integration — cancel the heat schedule."""
+"""Heat schedule and Wi-Fi recovery actions for MSpa."""
 import logging
 import time
 
 from homeassistant.const import EntityCategory
+from homeassistant.exceptions import HomeAssistantError
 
-from .const import DOMAIN
+from .connection import WifiRecoveryError
+from .const import CONF_WIFI_PASSWORD, CONF_WIFI_SSID, DOMAIN
 from .entity import MSpaButtonEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -20,7 +22,10 @@ _PRESS_GRACE_SECONDS = 20
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([MSpaCancelHeatSchedule(coordinator)])
+    buttons = [MSpaCancelHeatSchedule(coordinator)]
+    if not coordinator.api.is_demo:
+        buttons.append(MSpaReconnectWifi(coordinator))
+    async_add_entities(buttons)
 
 
 class MSpaCancelHeatSchedule(MSpaButtonEntity):
@@ -124,3 +129,46 @@ class MSpaCancelHeatSchedule(MSpaButtonEntity):
         # cancel stick: that entity re-renders as unknown, and its restore path
         # only reinstates a *future* value.
         self.coordinator.async_update_listeners()
+
+
+class MSpaReconnectWifi(MSpaButtonEntity):
+    """Send the saved network settings to the spa via Bluetooth if Wi-Fi is down."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:wifi"
+    _attr_suggested_object_id = "mspa_reconnect_wifi"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_name = "Reconnect Wi-Fi"
+        self._attr_unique_id = f"mspa_reconnect_wifi_{coordinator.device_id}"
+        self._attr_extra_state_attributes = {}
+
+    @property
+    def available(self) -> bool:
+        """Allow a recovery attempt even when normal spa entities are offline."""
+        data = self.coordinator.config_entry.data
+        return bool(data.get(CONF_WIFI_SSID) and data.get(CONF_WIFI_PASSWORD))
+
+    async def async_press(self) -> None:
+        if self._attr_extra_state_attributes.get("result") == "reconnecting":
+            return
+        if not self.available:
+            raise HomeAssistantError("Save Wi-Fi credentials in the MSpa integration first.")
+
+        self._attr_extra_state_attributes = {"result": "reconnecting"}
+        self.async_write_ha_state()
+        try:
+            data = self.coordinator.config_entry.data
+            result = await self.coordinator.api.async_reconnect_wifi(
+                data[CONF_WIFI_SSID], data[CONF_WIFI_PASSWORD]
+            )
+            self._attr_extra_state_attributes = {"result": result}
+        except WifiRecoveryError as error:
+            self._attr_extra_state_attributes = {"result": "failed", "error": str(error)}
+            raise HomeAssistantError(str(error)) from None
+        finally:
+            if self._attr_extra_state_attributes.get("result") == "reconnecting":
+                self._attr_extra_state_attributes = {"result": "failed"}
+            self.async_write_ha_state()
+        await self.coordinator.async_request_refresh()

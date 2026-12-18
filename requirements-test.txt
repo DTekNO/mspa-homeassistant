@@ -4,3 +4,8 @@
 # failure spent an entire development session switched off without anyone noticing.
 pytest>=8
 pyflakes>=3
+bleak-retry-connector
+cryptography
+requests
+voluptuous
+PyYAML

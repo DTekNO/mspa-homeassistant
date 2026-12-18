@@ -75,6 +75,23 @@ To configure the MSPA integration in Home Assistant:
      - `switch.mspa_hot_tub_filter`: To control the filtration system.
      - `sensor.mspa_hot_tub_fault`: To monitor the current fault status.
 
+## Bluetooth fallback and Wi-Fi recovery
+
+Enable **Bluetooth fallback** under **Configure** to keep reading and controlling
+the hot tub when Wi-Fi drops. Home Assistant needs a Bluetooth adapter or a
+connectable ESPHome Bluetooth proxy within range. The integration uses the MSpa
+cloud to import the paired device's Bluetooth Mesh keys, then uses the saved
+keys to communicate locally during outages. It prefers Wi-Fi and switches back
+automatically when Wi-Fi returns. The **Connection type** sensor shows the
+active connection.
+
+If the hot tub stays disconnected, **Reconnect Wi-Fi** can send the saved
+network settings over Bluetooth. Enter the 2.4 GHz network name and password
+during setup or under **Reconfigure** on an existing entry. Wi-Fi recovery
+requires the owner's MSpa account and access to the MSpa cloud for a fresh
+activation code. The button reports success when the hot tub is back online
+over Wi-Fi. You can replace or remove the saved network under **Reconfigure**.
+
 ## Integration page
 
 ![MSpa integration page showing device and entities](img/integration-page.png)

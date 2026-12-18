@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from datetime import timedelta, datetime, timezone
+from .connection import BLUETOOTH, WIFI_RECHECK_SECONDS, spa_is_online
 from .mspa_api import MSpaApiClient
 from .thermal import (
     A_ALPHA,
@@ -577,6 +578,7 @@ class MSpaUpdateCoordinator(DataUpdateCoordinator):
         self.region = self.config.get("region", "ROW")  # Default to ROW for safety
 
         self._last_data = {}
+        self.bluetooth_status: dict | None = None
         # When the spa last answered. Persisted, so the connectivity sensor can still
         # say how long it has been gone after a restart that happened mid-outage.
         self.last_seen_utc = None
@@ -1075,8 +1077,12 @@ class MSpaUpdateCoordinator(DataUpdateCoordinator):
             else:
                 status_data = await self.api.get_hot_tub_status()
 
+            connection_type = self.api.connection_type
+            self.bluetooth_status = dict(status_data) if connection_type == BLUETOOTH else None
+            previous_transport = self._last_data.get("connection_type")
             fault_value = status_data.get("fault", "")
             transformed_data = {
+                "connection_type": connection_type,
                 "water_temperature": float(status_data.get("water_temperature", 0))/2,
                 "target_temperature": float(status_data.get("temperature_setting", 0))/2,
                 "heater": "on" if status_data.get("heater_state", 0) else "off",
@@ -1101,10 +1107,13 @@ class MSpaUpdateCoordinator(DataUpdateCoordinator):
             # power, which is the exact case the connectivity sensor exists for: on
             # 07.10.2026 a PRCD trip took the heater, the controller and the radio in
             # the same second while the API went on replying.
-            if (transformed_data.get("is_online", True) is not False
-                    and transformed_data.get("ConnectType", "") != "offline"):
+            if spa_is_online(transformed_data):
                 self.last_seen_utc = dt_util.utcnow()
             _LOGGER.debug("Fetched MSpa transformed data: %s", transformed_data)
+            if self.api.bluetooth_fallback_enabled and not spa_is_online(transformed_data):
+                # A cloud shadow may contain cached states while both radios are unavailable.
+                self.update_interval = timedelta(seconds=WIFI_RECHECK_SECONDS)
+                return transformed_data
 
             # Read optional weather entity for ambient-condition bias.
             self.ambient_temp, self.ambient_wind = _read_weather_entity(
@@ -1778,7 +1787,10 @@ class MSpaUpdateCoordinator(DataUpdateCoordinator):
             # Auto-clear the schedule once its time has passed.
             self._clear_schedule_if_expired(new_temp)
 
-            # Check for power cycle and restore state if enabled
+            # A transport change alone cannot establish a spa power cycle.
+            if previous_transport is not None and previous_transport != connection_type:
+                self._last_is_online = None
+                self._last_snapshot = {}
             await self._check_power_cycle(transformed_data)
             
             # Handle temperature unit enforcement (if always_enforce_unit is enabled)
@@ -5677,6 +5689,9 @@ class MSpaUpdateCoordinator(DataUpdateCoordinator):
                 target_interval = ACTIVE_SCAN_INTERVAL
                 tier = "active"
 
+        if self.api.connection_type == BLUETOOTH:
+            target_interval = min(target_interval, WIFI_RECHECK_SECONDS)
+
         # Only log and update when the interval actually changes
         current_interval = self.update_interval.total_seconds()
         if current_interval != target_interval:
@@ -5715,7 +5730,7 @@ class MSpaUpdateCoordinator(DataUpdateCoordinator):
         2. Multiple simultaneous parameter changes indicating a reset
         3. Temperature unit reverting to default (typically F/1)
         """
-        current_is_online = data.get("is_online", True)
+        current_is_online = spa_is_online(data)
         power_cycle_detected = False
         detection_method = ""
         

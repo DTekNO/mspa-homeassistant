@@ -16,6 +16,7 @@ from .const import (
     CONF_SCHEDULE_LOOKAHEAD_DAYS,
     DEFAULT_SCHEDULE_LOOKAHEAD_DAYS,
 )
+from .connection import BLUETOOTH, WIFI
 from .entity import MSpaSensorEntity, MSpaBinarySensorEntity
 from .predictor import (
     HEAT_BUCKET_T1,
@@ -38,7 +39,7 @@ SENSOR_TYPES = {
 _STRUCTURED_KEYS = frozenset({
     "water_temperature", "target_temperature",
     "heater", "filter", "bubble", "jet", "ozone", "uvc",
-    "bubble_level", "fault",
+    "bubble_level", "fault", "connection_type",
 })
 
 # Keys whose values are numeric measurements (affects SensorStateClass).
@@ -101,7 +102,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         for key in SENSOR_TYPES
     ]
 
-    async_add_entities(entities)
+    async_add_entities([*entities, MSpaConnectionSensor(coordinator)])
     async_add_entities([MSpaFaultSensor(coordinator)], update_before_add=True)
     async_add_entities([MSpaAmbientLearningSensor(coordinator)], update_before_add=True)
     async_add_entities([MSpaFilterSensor(coordinator)], update_before_add=True)
@@ -201,6 +202,28 @@ class MSpaSensor(MSpaSensorEntity):
     @property
     def native_value(self):
         return self.coordinator._last_data.get(self._key)
+
+class MSpaConnectionSensor(MSpaSensorEntity):
+    """Show the connection that delivered the spa's live status."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_suggested_object_id = "mspa_connection_type"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_name = "Connection type"
+        self._attr_options = [WIFI, BLUETOOTH]
+        self._attr_unique_id = f"mspa_connection_type_{coordinator.device_id}"
+
+    @property
+    def native_value(self):
+        return self.coordinator._last_data.get("connection_type")
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.native_value is not None
+
 
 class MSpaDiagnosticSensor(MSpaSensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -2170,8 +2193,6 @@ class MSpaDeviceDetailSensor(MSpaSensorEntity):
     @property
     def extra_state_attributes(self):
         detail = getattr(self.coordinator, "device_detail", None) or {}
-        if not detail:
-            return {}
         # Expose the interesting fields; skip certificate (very long) and redundant IDs
         skip_keys = {"certificate", "enduser_id", "app_id"}
         attrs = {}
@@ -2182,4 +2203,6 @@ class MSpaDeviceDetailSensor(MSpaSensorEntity):
             if k == "warning_updated_at" and isinstance(v, (int, float)) and v > 0:
                 v = datetime.fromtimestamp(v, tz=timezone.utc).isoformat()
             attrs[k] = v
+        if self.coordinator.bluetooth_status is not None:
+            attrs["bluetooth_status"] = self.coordinator.bluetooth_status
         return attrs

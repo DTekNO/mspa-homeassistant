@@ -4,12 +4,14 @@ import voluptuous as cv
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.loader import async_get_integration
 
-from .const import DOMAIN
+from .bluetooth_transport import bluetooth_profile_store
+from .const import CONF_BLUETOOTH_FALLBACK, DEFAULT_BLUETOOTH_FALLBACK, DOMAIN
 from .device_compat import device_by_identifier
 from .coordinator import MSpaUpdateCoordinator
 
@@ -59,7 +61,11 @@ def _unregister_services(hass):
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up MSpa from a config entry."""
     coordinator = MSpaUpdateCoordinator(hass, entry)
-    await coordinator.api.async_init()
+    try:
+        await coordinator.api.async_init()
+    except (OSError, RuntimeError, ValueError) as error:
+        await coordinator.api.async_shutdown()
+        raise ConfigEntryNotReady("MSpa setup could not reach the configured device") from error
 
     # Keep the config entry title in sync with the device alias reported by the
     # MSpa cloud.  The title is set at creation time by the config flow, but the
@@ -138,7 +144,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     _LOGGER.info("Removing old entity '%s' (corrected uid already exists)", entity_id)
                     ent_reg.async_remove(entity_id)
 
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except BaseException:
+        await coordinator.api.async_shutdown()
+        raise
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
     _LOGGER.debug("MSpa integration %s setup %s %s", DOMAIN, entry.title, entry.entry_id)
@@ -159,7 +169,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Ensure options changes cause an immediate refresh
-    entry.add_update_listener(async_options_updated)
+    entry.async_on_unload(entry.add_update_listener(async_options_updated))
 
     _register_services(hass, coordinator)
     _LOGGER.info("MSpa integration %s %s setup complete",
@@ -172,7 +182,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     _LOGGER.debug("Unloading MSpa integration %s for entry %s", DOMAIN, entry.entry_id)
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if coordinator is not None:
+            await coordinator.api.async_shutdown()
         remaining = hass.data.get(DOMAIN, {})
         if not remaining:
             # Last entry unloaded — clean up services and cached auth
@@ -197,6 +209,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     return unload_ok
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the cached Mesh keys when the config entry is removed."""
+    await bluetooth_profile_store(hass, entry.entry_id).async_remove()
+
+
 async def async_remove_config_entry_device(
     hass: HomeAssistant, config_entry: ConfigEntry, device_entry
 ) -> bool:
@@ -214,4 +231,7 @@ async def async_options_updated(hass: HomeAssistant, entry: ConfigEntry):
     """Handle options update by refreshing coordinator data."""
     coordinator = hass.data[DOMAIN].get(entry.entry_id)
     if coordinator:
+        await coordinator.api.async_set_bluetooth_fallback(
+            entry.options.get(CONF_BLUETOOTH_FALLBACK, DEFAULT_BLUETOOTH_FALLBACK)
+        )
         await coordinator.async_request_refresh()
