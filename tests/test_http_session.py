@@ -21,6 +21,9 @@ import ast
 import importlib.util
 import re
 from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import requests
@@ -30,9 +33,14 @@ _SRC = Path(__file__).parent.parent / "custom_components" / "mspa" / "mspa_api.p
 
 def _real_module():
     """The genuine mspa_api, around the conftest stub of the same name."""
-    spec = importlib.util.spec_from_file_location("_mspa_api_real", _SRC)
+    spec = importlib.util.spec_from_file_location("custom_components.mspa._mspa_api_real", _SRC)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # These tests exercise HTTP only. The BLE modules depend on HA's Bluetooth stack.
+    with patch.dict(sys.modules, {
+        "custom_components.mspa.bluetooth_transport": SimpleNamespace(MSpaBluetooth=None),
+        "custom_components.mspa.mesh.protocol": SimpleNamespace(wifi_settings_payload=None),
+    }):
+        spec.loader.exec_module(mod)
     return mod
 
 

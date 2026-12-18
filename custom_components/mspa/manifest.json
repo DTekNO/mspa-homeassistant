@@ -5,7 +5,7 @@
     "@DTekNOdev"
   ],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["bluetooth_adapters"],
   "documentation": "https://github.com/DTekNO/mspa-homeassistant",
   "integration_type": "device",
   "iot_class": "local_polling",

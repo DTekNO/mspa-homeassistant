@@ -24,16 +24,46 @@
         "data_description": {
           "device_id": "Which spa on this account to add. Only one can be set up per entry — add the integration again for a second spa."
         }
+      },
+      "wifi_recovery": {
+        "title": "Wi-Fi recovery",
+        "description": "Save the hot tub’s Wi-Fi credentials to enable the Reconnect Wi-Fi button. You can leave both fields blank to skip this step.",
+        "data": {
+          "wifi_ssid": "2.4 GHz Wi-Fi network name",
+          "wifi_password": "Wi-Fi password"
+        },
+        "data_description": {
+          "wifi_ssid": "The network your hot tub should use after a Wi-Fi outage.",
+          "wifi_password": "The password for the network you entered."
+        }
+      },
+      "reconfigure": {
+        "title": "Wi-Fi recovery",
+        "description": "Save the Wi-Fi credentials the hot tub should use when you press Reconnect Wi-Fi. Leave the password blank to keep the saved password for the same network.",
+        "data": {
+          "wifi_ssid": "2.4 GHz Wi-Fi network name",
+          "wifi_password": "Wi-Fi password",
+          "remove_wifi_credentials": "Remove saved Wi-Fi credentials"
+        },
+        "data_description": {
+          "wifi_ssid": "The network your hot tub should use after a Wi-Fi outage.",
+          "wifi_password": "The password for the network you entered.",
+          "remove_wifi_credentials": "Remove the saved network name and password and turn off the recovery button."
+        }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect",
       "invalid_auth": "Invalid authentication",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "invalid_wifi_ssid": "Enter a Wi-Fi network name between 1 and 32 bytes.",
+      "invalid_wifi_password": "Enter a WPA/WPA2 password of 8 to 63 bytes or a 64-character hexadecimal key."
     },
     "abort": {
       "already_configured": "This device is already configured.",
-      "no_devices_available": "All MSpa devices on this account are already configured."
+      "no_devices_available": "All MSpa devices on this account are already configured.",
+      "demo_no_wifi_recovery": "Wi-Fi recovery is unavailable for demo spas.",
+      "reconfigure_successful": "Wi-Fi recovery settings saved."
     }
   },
   "options": {
@@ -42,6 +72,7 @@
         "title": "MSpa Integration Settings",
         "description": "Configure the power consumption values for accurate energy monitoring. These values are based on your hot tub model specifications but can be adjusted to match your actual measurements.",
         "data": {
+          "bluetooth_fallback": "Bluetooth fallback",
           "pump_power": "Pump/Filter Power (Watts)",
           "bubble_power": "Bubble Generator Power (Watts)",
           "heater_power_preheat": "Heater Preheat Power (Watts)",
@@ -56,6 +87,7 @@
           "offline_after_minutes": "Call the spa offline after (minutes)"
         },
         "data_description": {
+          "bluetooth_fallback": "Use Bluetooth when the integration can’t reach the hot tub over Wi-Fi. The integration switches back when Wi-Fi returns.",
           "pump_power": "Power consumption when the filter pump is running (typically 60W)",
           "bubble_power": "Power consumption when bubbles are active (typically 900W)",
           "heater_power_preheat": "Power consumption during preheat mode (typically 1500W)",
